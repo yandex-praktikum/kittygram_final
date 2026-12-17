@@ -1,0 +1,65 @@
+volumes:
+  pg_data:
+  static:
+  media:
+
+services:
+  db:
+    restart: unless-stopped
+    image: postgres:13
+    env_file: .env
+    volumes:
+      - pg_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U \"$$POSTGRES_USER\" -d \"$$POSTGRES_DB\""]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+  backend:
+    restart: unless-stopped
+    image: ${DOCKERHUB_USERNAME:?Set DOCKERHUB_USERNAME}/kittygram_backend:${IMAGE_TAG:?Set IMAGE_TAG}
+    env_file: .env
+    environment:
+      STATIC_ROOT: /srv/static/django
+      MEDIA_ROOT: /srv/media
+    volumes:
+      - static:/srv/static
+      - media:/srv/media
+    depends_on:
+      db:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "from urllib.request import urlopen; urlopen('http://127.0.0.1:8000/admin/login/', timeout=3).close()"]
+      interval: 5s
+      timeout: 4s
+      start_period: 15s
+      retries: 20
+  frontend:
+    image: ${DOCKERHUB_USERNAME:?Set DOCKERHUB_USERNAME}/kittygram_frontend:${IMAGE_TAG:?Set IMAGE_TAG}
+    command:
+      - sh
+      - -ec
+      - |
+        mkdir -p /srv/static/frontend
+        for asset in /app/build/*; do
+          if [ "$$asset" != /app/build/index.html ]; then
+            cp -R "$$asset" /srv/static/frontend/
+          fi
+        done
+        cp /app/build/index.html /srv/static/frontend/index.html.next
+        mv /srv/static/frontend/index.html.next /srv/static/frontend/index.html
+    volumes:
+      - static:/srv/static
+  gateway:
+    restart: unless-stopped
+    image: ${DOCKERHUB_USERNAME:?Set DOCKERHUB_USERNAME}/kittygram_gateway:${IMAGE_TAG:?Set IMAGE_TAG}
+    ports:
+      - "127.0.0.1:${KITTYGRAM_PORT:-9000}:80"
+    volumes:
+      - static:/srv/static:ro
+      - media:/srv/media:ro
+    depends_on:
+      backend:
+        condition: service_healthy
+      frontend:
+        condition: service_completed_successfully

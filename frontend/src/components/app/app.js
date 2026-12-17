@@ -18,6 +18,9 @@ import { EditCardPage } from "../edit-card-page/edit-card-page";
 import styles from "./app.module.css";
 
 function App() {
+  const basename = /^\/kittygram(?:\/|$)/.test(window.location.pathname)
+    ? "/kittygram"
+    : "/";
   const [userState, setUserState] = React.useState({});
   const [currentCard, setCurrentCard] = React.useState({});
   const [queryPage, setQueryPage] = React.useState(1);
@@ -36,7 +39,7 @@ function App() {
   return (
     <div className={styles.app}>
       <UserContext.Provider value={[userState, setUserState]}>
-        <BrowserRouter>
+        <BrowserRouter basename={basename}>
           <Header setQueryPage={setQueryPage} />
           <main className={styles.content}>
             <Switch>

@@ -1,0 +1,202 @@
+name: Kittygram CI/CD
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  backend_tests:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      SECRET_KEY: ci-only-kittygram-key
+      POSTGRES_DB: kittygram
+      POSTGRES_USER: kittygram_user
+      POSTGRES_PASSWORD: ci-only-postgres-password
+      DB_HOST: 127.0.0.1
+      ALLOWED_HOSTS: localhost,127.0.0.1,testserver
+    services:
+      db:
+        image: postgres:13
+        env:
+          POSTGRES_DB: kittygram
+          POSTGRES_USER: kittygram_user
+          POSTGRES_PASSWORD: ci-only-postgres-password
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -h 127.0.0.1 -U kittygram_user -d kittygram"
+          --health-interval 5s --health-timeout 3s --health-retries 20
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+          cache: pip
+          cache-dependency-path: backend/requirements.txt
+      - name: Install dependencies
+        run: |
+          python -m pip install -r backend/requirements.txt
+          python -m pip check
+      - name: Lint and test Django
+        run: |
+          python -m ruff check backend
+          python backend/manage.py check
+          python backend/manage.py makemigrations --check --dry-run
+          python backend/manage.py migrate --noinput
+          python backend/manage.py test cats --verbosity 2
+      - name: Check files for submission
+        run: |
+          cmp .github/workflows/main.yml kittygram_workflow.yml
+          bash -n deploy/release.sh
+          python -m pytest tests/test_files.py -k 'not edu_provisioning_id'
+
+  frontend_tests:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: frontend
+    env:
+      CI: 'true'
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '18'
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - run: npm ci
+      - run: npm test -- --watchAll=false --runInBand
+      - run: npm run build
+
+  compose_tests:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      DOCKERHUB_USERNAME: kittygram-ci
+      IMAGE_TAG: validation
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Validate and start containers
+        run: |
+          sed -e 's/^POSTGRES_PASSWORD=$/POSTGRES_PASSWORD=ci-temporary-db-password/' \
+              -e 's/^SECRET_KEY=$/SECRET_KEY=ci-temporary-django-key/' .env.example > .env
+          docker compose config --quiet
+          docker compose -f docker-compose.production.yml config --quiet
+          docker compose up -d --build
+      - name: Check gateway and API
+        run: python deploy/check-local.py http://localhost:9000
+      - name: Check migration state and Nginx
+        run: |
+          docker compose exec -T backend python manage.py migrate --check
+          docker compose exec -T gateway nginx -t
+      - name: Show container logs on failure
+        if: failure()
+        run: |
+          docker compose ps -a
+          docker compose logs --tail 80
+      - name: Stop CI containers
+        if: always()
+        run: docker compose down
+
+  publish:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.ENABLE_RELEASE == 'true'
+    needs: [backend_tests, frontend_tests, compose_tests]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    strategy:
+      matrix:
+        include:
+          - image: kittygram_backend
+            context: ./backend
+          - image: kittygram_frontend
+            context: ./frontend
+          - image: kittygram_gateway
+            context: ./nginx
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: docker/setup-qemu-action@v3
+        if: vars.DEPLOY_PLATFORM != '' && vars.DEPLOY_PLATFORM != 'linux/amd64'
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          username: ${{ vars.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+      - uses: docker/build-push-action@v6
+        with:
+          context: ${{ matrix.context }}
+          platforms: ${{ vars.DEPLOY_PLATFORM || 'linux/amd64' }}
+          push: true
+          tags: ${{ vars.DOCKERHUB_USERNAME }}/${{ matrix.image }}:${{ github.sha }}
+
+  deploy:
+    needs: publish
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    environment: production
+    concurrency:
+      group: kittygram-production
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Deploy the published SHA over SSH
+        env:
+          SSH_HOST: ${{ vars.SSH_HOST }}
+          SSH_PORT: ${{ vars.SSH_PORT || '22' }}
+          SSH_USER: ${{ vars.SSH_USER }}
+          SSH_PRIVATE_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+          SSH_KNOWN_HOSTS: ${{ secrets.SSH_KNOWN_HOSTS }}
+          DOCKERHUB_USERNAME: ${{ vars.DOCKERHUB_USERNAME }}
+        run: |
+          [[ "$SSH_HOST" =~ ^[a-zA-Z0-9][a-zA-Z0-9.-]*$ ]]
+          [[ "$SSH_USER" =~ ^[a-zA-Z_][a-zA-Z0-9_-]*$ ]]
+          [[ "$SSH_PORT" =~ ^[0-9]+$ ]]
+          [[ "$DOCKERHUB_USERNAME" =~ ^[a-z0-9][a-z0-9_-]*$ ]]
+          : "${SSH_PRIVATE_KEY:?Configure the deployment key}" "${SSH_KNOWN_HOSTS:?Configure the server host key}"
+          keydir=$(mktemp -d)
+          trap 'rm -f "$keydir/key" "$keydir/known_hosts" && rmdir "$keydir"' EXIT
+          umask 077
+          printf '%s\n' "$SSH_PRIVATE_KEY" > "$keydir/key"
+          printf '%s\n' "$SSH_KNOWN_HOSTS" > "$keydir/known_hosts"
+          ssh_command=(ssh -o BatchMode=yes -o StrictHostKeyChecking=yes
+            -o "UserKnownHostsFile=$keydir/known_hosts" -i "$keydir/key"
+            -p "$SSH_PORT" "$SSH_USER@$SSH_HOST")
+          "${ssh_command[@]}" "mkdir -p ~/kittygram && cat > ~/kittygram/compose-$GITHUB_SHA.yml" < docker-compose.production.yml
+          "${ssh_command[@]}" "bash -s -- '$GITHUB_SHA' '$DOCKERHUB_USERNAME'" < deploy/release.sh
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Verify public endpoints and images
+        env:
+          SECRET_KEY: ci-only-kittygram-key
+        run: |
+          python -m pip install -r backend/requirements.txt
+          python -m pytest
+      - name: Notify in Telegram
+        env:
+          TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: |
+          : "${TELEGRAM_TOKEN:?Configure the Telegram bot token}" "${TELEGRAM_CHAT_ID:?Configure the Telegram chat ID}"
+          site=$(sed -n 's/^kittygram_domain: //p' tests.yml)
+          curl --fail --silent --show-error --max-time 20 \
+            --data-urlencode "chat_id=$TELEGRAM_CHAT_ID" \
+            --data-urlencode "text=Kittygram deployed: $site (${GITHUB_SHA:0:12}). $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" \
+            "https://api.telegram.org/bot$TELEGRAM_TOKEN/sendMessage" |
+            python -c 'import json, sys; sys.exit(not json.load(sys.stdin)["ok"])'

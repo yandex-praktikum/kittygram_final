@@ -1,0 +1,37 @@
+# Place inside nginx's http context, then replace the example values.
+# If an existing virtual host uses this IP, merge the relevant locations.
+server {
+    listen 80;
+    server_name 203.0.113.10;
+    client_max_body_size 10m;
+
+    location / {
+        proxy_set_header Host $http_host;
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_pass http://127.0.0.1:9000;
+    }
+}
+
+server {
+    listen 80;
+    server_name kittygram.example.org;
+    return 301 https://kittygram.example.org$request_uri;
+}
+
+server {
+    listen 443 ssl;
+    server_name kittygram.example.org;
+    ssl_certificate /etc/letsencrypt/live/kittygram.example.org/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/kittygram.example.org/privkey.pem;
+    client_max_body_size 10m;
+
+    location / {
+        proxy_set_header Host $http_host;
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_pass http://127.0.0.1:9000;
+    }
+}
+
+# Keep Taski in its existing virtual host with its own local upstream.

@@ -147,6 +147,8 @@ dmypy.json
 
 # папки со статикой и медиа
 media/
+collected_static/
+/.local-checks/
 
 # Others
 node_modules

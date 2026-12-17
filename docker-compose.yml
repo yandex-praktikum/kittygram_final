@@ -1,27 +1,65 @@
-version: '3'
-
 volumes:
   pg_data:
   static:
+  media:
 
 services:
   db:
     image: postgres:13
+    env_file: .env
     volumes:
       - pg_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U \"$$POSTGRES_USER\" -d \"$$POSTGRES_DB\""]
+      interval: 5s
+      timeout: 3s
+      retries: 20
   backend:
-    build: ./backend/
+    image: kittygram_backend:local
+    build: ./backend
     env_file: .env
+    environment:
+      STATIC_ROOT: /srv/static/django
+      MEDIA_ROOT: /srv/media
+    volumes:
+      - static:/srv/static
+      - media:/srv/media
+    depends_on:
+      db:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "from urllib.request import urlopen; urlopen('http://127.0.0.1:8000/admin/login/', timeout=3).close()"]
+      interval: 5s
+      timeout: 4s
+      start_period: 15s
+      retries: 20
   frontend:
-    env_file: .env
-    build: ./frontend/
-    command: cp -r /app/build/. /static/
+    image: kittygram_frontend:local
+    build: ./frontend
+    command:
+      - sh
+      - -ec
+      - |
+        mkdir -p /srv/static/frontend
+        for asset in /app/build/*; do
+          if [ "$$asset" != /app/build/index.html ]; then
+            cp -R "$$asset" /srv/static/frontend/
+          fi
+        done
+        cp /app/build/index.html /srv/static/frontend/index.html.next
+        mv /srv/static/frontend/index.html.next /srv/static/frontend/index.html
     volumes:
-      - static:/static
+      - static:/srv/static
   gateway:
-    build: ./nginx/
-    env_file: .env
+    image: kittygram_gateway:local
+    build: ./nginx
     ports:
-      - 9000:80
+      - "127.0.0.1:${KITTYGRAM_PORT:-9000}:80"
     volumes:
-      - static:/static
+      - static:/srv/static:ro
+      - media:/srv/media:ro
+    depends_on:
+      backend:
+        condition: service_healthy
+      frontend:
+        condition: service_completed_successfully
